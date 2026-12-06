@@ -533,6 +533,14 @@ def resolve_active_adb_target(serial_or_ip, dev=None):
                     model = p.split(":", 1)[1]
             active_devices.append((ep, model))
 
+    # 0a. Emuladores locales: varias instancias comparten 127.0.0.1, solo vale el puerto exacto
+    if (dev and is_loopback_ip(dev.get("ip"))) or is_loopback_ip(target_str):
+        exact = str((dev or {}).get("serial") or "")
+        if not exact and dev and dev.get("port"):
+            exact = f"{dev['ip']}:{dev['port']}"
+        exact = exact or target_str
+        return exact
+
     # 0. Si dev es un renglón Wi-Fi explícito, buscar primero si su IP ya está conectada en ADB
     if dev and not dev.get("is_usb") and dev.get("ip"):
         wifi_ip = str(dev["ip"]).strip()
@@ -2146,6 +2154,9 @@ def get_adb_connected_and_mdns(subnet=None, local_ip=None, target_ips=None):
                         model = p.split(":", 1)[1]
                 if ":" in ep and re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", ep):
                     ip, port = ep.split(":", 1)
+                    if is_loopback_ip(ip):
+                        # Emuladores locales: se listan por instancia en get_local_emulator_devices()
+                        continue
                     connected_map[ip] = (port, model, ep)
                 elif "._adb" in ep:
                     svc_prefix = ep.split(".")[0]
@@ -2237,6 +2248,138 @@ def check_tcp_ports_fast(ip, ports, timeout=0.8):
         except Exception:
             pass
     return open_list
+
+_EMU_CONNECT_FAIL_CACHE = {}
+_EMU_DISPLAYS_CACHE = {}
+_EMU_LOOPBACK_EP_RE = re.compile(r"^127\.\d+\.\d+\.\d+:\d+$")
+
+
+def is_loopback_ip(ip):
+    """True si la IP es de loopback (127.x.x.x), usada por emuladores locales (BlueStacks, MuMu, Nox, MEmu)."""
+    return str(ip or "").strip().startswith("127.")
+
+
+def _local_emulator_candidate_ports():
+    """Puertos ADB locales típicos de emuladores Android (varias instancias)."""
+    ports = set()
+    ports.update(5555 + 10 * i for i in range(16))        # BlueStacks 5 / X (5555, 5565, 5575, ...)
+    ports.add(7555)                                        # MuMu 6
+    ports.update(16384 + 32 * i for i in range(8))         # MuMu 12
+    ports.add(62001)                                       # Nox (instancia principal)
+    ports.update(range(62025, 62033))                      # Nox (instancias adicionales)
+    ports.update(21503 + 10 * i for i in range(8))         # MEmu
+    # Puertos reales declarados en la configuración de BlueStacks (todas las instancias)
+    for conf in (r"C:\ProgramData\BlueStacks_nxt\bluestacks.conf", r"C:\ProgramData\BlueStacks\bluestacks.conf"):
+        try:
+            with open(conf, "r", encoding="utf-8", errors="ignore") as fh:
+                for m in re.finditer(r'adb_port="(\d+)"', fh.read()):
+                    ports.add(int(m.group(1)))
+        except Exception:
+            pass
+    return sorted(ports)
+
+
+def _probe_loopback_ports(ports, timeout=0.25):
+    """Sondeo paralelo de puertos en 127.0.0.1 (en loopback un puerto cerrado responde de inmediato)."""
+    def _chk(p):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                return p if s.connect_ex(("127.0.0.1", int(p))) == 0 else None
+        except Exception:
+            return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        return [str(p) for p in ex.map(_chk, ports) if p]
+
+
+def _read_loopback_adb_endpoints(cflags=0):
+    """Devuelve {ep: (estado, modelo)} de los endpoints ADB 127.x.x.x:puerto."""
+    eps = {}
+    try:
+        res = subprocess.run(["adb", "devices", "-l"], capture_output=True, text=True, errors="replace", creationflags=cflags, timeout=3)
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and _EMU_LOOPBACK_EP_RE.match(parts[0]):
+                model = ""
+                for p in parts[2:]:
+                    if p.startswith("model:"):
+                        model = p.split(":", 1)[1]
+                eps[parts[0]] = (parts[1], model)
+    except Exception:
+        pass
+    return eps
+
+
+def get_local_emulator_devices(user_disconnected=None, net_name=""):
+    """
+    Detecta TODAS las instancias de emuladores Android locales (BlueStacks, MuMu, Nox, MEmu).
+    Cada instancia escucha en un puerto distinto de 127.0.0.1, así que se conecta y se lista
+    por separado (clave EMU:127.0.0.1:puerto) en lugar de fusionarlas todas bajo la IP 127.0.0.1.
+    Respeta las desconexiones manuales del usuario (no reconecta esa instancia).
+    """
+    cflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    skip = set(user_disconnected or ())
+    active = _read_loopback_adb_endpoints(cflags)
+    open_ports = _probe_loopback_ports(_local_emulator_candidate_ports())
+
+    now = time.time()
+    attempted = False
+    for p in open_ports:
+        ep = f"127.0.0.1:{p}"
+        if active.get(ep, ("",))[0] == "device" or ep in skip:
+            continue
+        if now - _EMU_CONNECT_FAIL_CACHE.get(ep, 0) < 60.0:
+            continue
+        attempted = True
+        try:
+            out = subprocess.run(["adb", "connect", ep], capture_output=True, text=True, errors="replace", creationflags=cflags, timeout=5).stdout.lower()
+            if "connected to" not in out:
+                _EMU_CONNECT_FAIL_CACHE[ep] = now
+        except Exception:
+            _EMU_CONNECT_FAIL_CACHE[ep] = now
+    if attempted:
+        time.sleep(0.5)
+        active = _read_loopback_adb_endpoints(cflags)
+
+    # Mostrar: instancias presentes en ADB + instancias desconectadas manualmente cuyo puerto sigue abierto
+    eps = set(ep for ep, (st, _) in active.items() if st in ("device", "unauthorized"))
+    for p in open_ports:
+        ep = f"127.0.0.1:{p}"
+        if ep in skip:
+            eps.add(ep)
+
+    devs = []
+    for ep in sorted(eps, key=lambda e: int(e.rsplit(":", 1)[1])):
+        ip, port = ep.rsplit(":", 1)
+        status, model = active.get(ep, ("", ""))
+        connected = (status == "device")
+        base = model or "Emulador Android"
+        name = f"{base} (Emulador :{port})"
+        displays = [0]
+        if connected:
+            if ep not in _EMU_DISPLAYS_CACHE:
+                _EMU_DISPLAYS_CACHE[ep] = get_device_displays(ep, device_name=base)
+            displays = _EMU_DISPLAYS_CACHE[ep]
+        devs.append({
+            "key": f"EMU:{ep}",
+            "ip": ip,
+            "mac": "Emulador local",
+            "name": name,
+            "port": port,
+            "serial": ep,
+            "is_adb_connected": connected,
+            "is_port_open": connected or (port in open_ports),
+            "is_local_or_router": False,
+            "is_static": False,
+            "is_known": True,
+            "is_usb": False,
+            "is_emulator": True,
+            "displays": displays,
+            "network": net_name,
+            "is_on_current_net": True,
+        })
+    return devs
+
 
 def scan_live_wifi_devices(status_callback=None):
     """
@@ -2333,6 +2476,10 @@ def scan_live_wifi_devices(status_callback=None):
                 port_results[ip] = open_p
 
     results = list(usb_results)
+    try:
+        results.extend(get_local_emulator_devices(net_name=current_net_name))
+    except Exception:
+        pass
     for ip in all_candidate_ips:
         # Permitir siempre equipos conectados por ADB, detectados por mDNS o reportados por un USB conectado (aunque estén en otra subred o VPN)
         if not ip.startswith(subnet + ".") and ip not in connected_map and ip not in mdns_ports and ip not in usb_wlan_ips:
@@ -2440,6 +2587,23 @@ def scan_live_wifi_devices(status_callback=None):
 def connect_ip_automatically(ip, known_port="", status_callback=None):
     """Conecta una IP por ADB probando puertos abiertos con tiempo de espera adecuado para el handshake."""
     cflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    # Emulador local: conectar exactamente al puerto de esa instancia (no a otra en 127.0.0.1)
+    if is_loopback_ip(ip) and known_port and str(known_port).isdigit():
+        ep = f"{ip}:{known_port}"
+        if status_callback:
+            status_callback(f"Conectando ADB a {ep}...")
+        _EMU_CONNECT_FAIL_CACHE.pop(ep, None)
+        is_online, out, is_unauth = connect_adb_endpoint_verified(ep, cflags=cflags, attempts=2)
+        if is_online:
+            model = ""
+            try:
+                model = subprocess.run(["adb", "-s", ep, "shell", "getprop", "ro.product.model"], capture_output=True, text=True, creationflags=cflags, timeout=2).stdout.strip()
+            except Exception:
+                pass
+            return True, ep, model
+        return False, out or f"El emulador en {ep} no respondió por ADB.", ""
+
     ports_to_try = []
     if known_port and str(known_port) not in ("USB", "", "None"):
         ports_to_try.append(str(known_port))
@@ -2977,6 +3141,14 @@ class RealTimeMultiADBApp:
                     live_map[k] = u
                     if u.get("wlan_ip"):
                         usb_wlan_ips.add(u["wlan_ip"])
+
+                # 1b. Instancias de emuladores locales (BlueStacks, MuMu, Nox...), una fila por puerto
+                try:
+                    for e_dev in get_local_emulator_devices(self.user_disconnected, self.current_net_name):
+                        sync_dev_mic_caches(e_dev)
+                        live_map[e_dev["key"]] = e_dev
+                except Exception:
+                    pass
 
                 # 2. Conexiones ADB y puertos MDNS (incluye consulta unicast periódica para detectar puertos dinámicos nuevos)
                 should_probe_tcp = (now_curr - getattr(self, "_last_port_probe_time", 0) > 30.0)
@@ -3637,6 +3809,18 @@ class RealTimeMultiADBApp:
             return
 
         serial_target = dev.get("serial") or (f"{ip}:{dev['port']}" if dev.get("port") else ip)
+        if dev.get("is_emulator") or is_loopback_ip(ip):
+            # Solo esta instancia: no tocar las demás que comparten 127.0.0.1
+            cflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            self.user_disconnected.add(serial_target)
+            try:
+                subprocess.run(["adb", "disconnect", serial_target], capture_output=True, creationflags=cflags, timeout=3)
+            except Exception:
+                pass
+            dev["is_adb_connected"] = False
+            self.set_status(f"Emulador {dev['name']} desconectado de ADB.")
+            self._update_row_state_by_key(dev_key, dev)
+            return
         self.user_disconnected.add(ip)
         self.user_disconnected.add(serial_target)
         if ":" in serial_target:
@@ -6591,6 +6775,12 @@ class RealTimeMultiADBApp:
         cflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         subprocess.run(["adb", "disconnect"], capture_output=True, creationflags=cflags, timeout=3)
         for k, info in self.device_rows.items():
+            if info["dev"].get("is_emulator"):
+                # Evitar que el monitor vuelva a conectar automáticamente el emulador
+                self.user_disconnected.add(info["dev"].get("serial") or k[4:])
+                info["dev"]["is_adb_connected"] = False
+                self._update_row_state_by_key(k, info["dev"])
+                continue
             if not info["dev"]["is_local_or_router"]:
                 info["dev"]["is_adb_connected"] = False
                 ip = info["dev"]["ip"]
