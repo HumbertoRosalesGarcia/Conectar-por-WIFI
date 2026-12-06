@@ -5754,14 +5754,15 @@ class RealTimeMultiADBApp:
         return None
 
     @staticmethod
-    def _read_apk_package_name(apk_path):
-        """Extrae el nombre de paquete (package) leyendo AndroidManifest.xml binario dentro del APK (sin aapt)."""
+    def _read_apk_manifest_info(apk_path):
+        """Extrae package, versionCode y versionName leyendo AndroidManifest.xml binario del APK (sin aapt)."""
         import zipfile
+        info = {"package": "", "versionCode": None, "versionName": ""}
         try:
             with zipfile.ZipFile(apk_path, "r") as zf:
                 data = zf.read("AndroidManifest.xml")
             if len(data) < 16:
-                return ""
+                return info
             pos = 8
             strings = []
             while pos + 8 <= len(data):
@@ -5805,16 +5806,25 @@ class RealTimeMultiADBApp:
                         for _ in range(attr_cnt):
                             if apos + 20 > pos + csz:
                                 break
-                            _ns, aname_idx, rval_idx, _tsz, _r0, _dtype, _dval = struct.unpack_from("<IIIHBBI", data, apos)
+                            _ns, aname_idx, rval_idx, _tsz, _r0, _dtype, dval = struct.unpack_from("<IIIHBBI", data, apos)
                             aname = strings[aname_idx] if 0 <= aname_idx < len(strings) else ""
                             if aname == "package" and 0 <= rval_idx < len(strings):
-                                return strings[rval_idx].strip()
+                                info["package"] = strings[rval_idx].strip()
+                            elif aname == "versionName" and 0 <= rval_idx < len(strings):
+                                info["versionName"] = strings[rval_idx].strip()
+                            elif aname == "versionCode":
+                                info["versionCode"] = int(dval)
                             apos += attr_sz
                         break
                 pos += csz
         except Exception:
             pass
-        return ""
+        return info
+
+    @staticmethod
+    def _read_apk_package_name(apk_path):
+        """Extrae el nombre de paquete (package) leyendo AndroidManifest.xml binario dentro del APK (sin aapt)."""
+        return RealTimeMultiADBApp._read_apk_manifest_info(apk_path).get("package", "")
 
     def open_apk_installer(self):
         win = getattr(self, "_apk_win", None)
@@ -5844,7 +5854,7 @@ class RealTimeMultiADBApp:
         row_status = {}         # clave -> texto de resultado de instalación
         shown = {"keys": [], "sig": None}
         state = {"installing": False, "after": None}
-        auto_replace_var = tk.BooleanVar(value=True)
+        auto_replace_var = tk.BooleanVar(value=False)
 
         main = ttk.Frame(win, padding=10)
         main.pack(fill=tk.BOTH, expand=True)
@@ -5912,7 +5922,7 @@ class RealTimeMultiADBApp:
         ttk.Button(apk_btns, text="🗑 Limpiar lista", command=clear_apks).pack(side=tk.LEFT, padx=(0, 12))
         ttk.Checkbutton(
             apk_btns,
-            text="Reemplazar automáticamente si hay conflicto de firma o versión anterior",
+            text="Desinstalar y reemplazar solo en conflicto de firma/versión menor (nunca al actualizar)",
             variable=auto_replace_var
         ).pack(side=tk.RIGHT)
 
@@ -6167,10 +6177,75 @@ class RealTimeMultiADBApp:
                 return m.group(1).strip()
             return self._read_apk_package_name(apk)
 
-        def _install_one_apk(target, apk, on_wait=None, allow_replace=True):
-            """Instala o actualiza un APK. Si Android rechaza por firma distinta o versión anterior
-            y allow_replace está activo, desinstala la versión en conflicto y la instala limpia.
+        def _ver_tuple(vstr):
+            nums = [int(x) for x in re.findall(r"\d+", str(vstr or ""))]
+            return tuple(nums)
+
+        def _get_installed_pkg_info(target, pkg):
+            """Consulta si el paquete ya está instalado y devuelve versionCode/versionName."""
+            res_info = {"installed": False, "versionCode": None, "versionName": ""}
+            if not pkg:
+                return res_info
+            try:
+                r = subprocess.run(["adb", "-s", str(target), "shell", "dumpsys", "package", pkg],
+                                   capture_output=True, text=True, errors="replace",
+                                   creationflags=cflags, timeout=8)
+                out = r.stdout or ""
+                if f"Package [{pkg}]" not in out:
+                    return res_info
+                res_info["installed"] = True
+                m_vc = re.search(r"versionCode=(\d+)", out)
+                if m_vc:
+                    res_info["versionCode"] = int(m_vc.group(1))
+                m_vn = re.search(r"versionName=([^\s\r\n]+)", out)
+                if m_vn:
+                    res_info["versionName"] = m_vn.group(1).strip()
+            except Exception:
+                pass
+            return res_info
+
+        def _install_one_apk(target, apk, on_wait=None, allow_replace=False):
+            """Instala o actualiza un APK directamente sobre la aplicación existente (adb install -r).
+            GARANTÍA: Si el APK tiene una versión mayor que la instalada, NUNCA desinstala la app previa;
+            siempre reinstala encima conservando los datos.
             Devuelve (ok, mensaje)."""
+            apk_meta = self._read_apk_manifest_info(apk)
+            pkg_name = apk_meta.get("package", "")
+            apk_vc = apk_meta.get("versionCode")
+            apk_vn = apk_meta.get("versionName", "")
+            inst_meta = _get_installed_pkg_info(target, pkg_name) if pkg_name else {"installed": False, "versionCode": None, "versionName": ""}
+            inst_exists = bool(inst_meta.get("installed"))
+            inst_vc = inst_meta.get("versionCode")
+            inst_vn = inst_meta.get("versionName", "")
+
+            is_higher_version = False
+            if inst_exists:
+                if apk_vc is not None and inst_vc is not None:
+                    if apk_vc > inst_vc:
+                        is_higher_version = True
+                    elif apk_vc == inst_vc and apk_vn and inst_vn and _ver_tuple(apk_vn) > _ver_tuple(inst_vn):
+                        is_higher_version = True
+                elif apk_vn and inst_vn and _ver_tuple(apk_vn) > _ver_tuple(inst_vn):
+                    is_higher_version = True
+
+            if inst_exists and on_wait:
+                if is_higher_version and inst_vn and apk_vn:
+                    on_wait(f"⏳ Actualizando sobre instalada (v{inst_vn} → v{apk_vn})...")
+                elif apk_vn:
+                    on_wait(f"⏳ Reinstalando sobre instalada (v{apk_vn})...")
+
+            # Errores definitivos donde cambiar banderas (-g/-t) no cambia el resultado
+            fatal_codes = (
+                "install_failed_update_incompatible",
+                "signatures do not match",
+                "install_failed_version_downgrade",
+                "install_failed_insufficient_storage",
+                "install_failed_older_sdk",
+                "install_failed_user_restricted",
+                "install_failed_aborted",
+                "install_parse_failed",
+            )
+
             def _try_attempts(extra_flags=()):
                 flag_sets = [
                     ["install", "-r", "-t", "-g", *extra_flags, apk],
@@ -6189,36 +6264,40 @@ class RealTimeMultiADBApp:
                     if "success" in low and "failure" not in low:
                         return True, "OK"
                     last_out = out
-                    if idx_a < len(flag_sets) - 1 and (
-                        "unknown option" in low or "invalid option" in low
-                        or "usage: pm install" in low or "usage: adb install" in low
-                        or ("-g" in low and "not" in low) or ("-t" in low and "not" in low)
-                    ):
+                    if idx_a < len(flag_sets) - 1 and not any(fc in low for fc in fatal_codes):
                         continue
                     break
                 return False, last_out
 
             ok, last = _try_attempts()
             if ok:
+                if inst_exists:
+                    if is_higher_version and inst_vn and apk_vn:
+                        return True, f"actualizada sobre existente (v{inst_vn} → v{apk_vn})"
+                    return True, "actualizada sobre existente"
                 return True, "OK"
             if last == "__TIMEOUT__":
                 return False, "Tiempo de espera agotado (¿aviso sin aceptar en el dispositivo?)"
 
             low_last = (last or "").lower()
-            # 1. Si es downgrade de versión, intentar primero con -d (conserva datos si es debuggable)
+            # 1. Si es downgrade de versión, intentar primero con -d (conserva datos sin desinstalar)
             if "install_failed_version_downgrade" in low_last:
                 ok_d, last_d = _try_attempts(extra_flags=("-d",))
                 if ok_d:
-                    return True, "OK (downgrade)"
+                    return True, "actualizada sobre existente (downgrade)"
                 if last_d != "__TIMEOUT__":
                     last = last_d
                     low_last = (last or "").lower()
 
-            # 2. Si persiste conflicto de firma (INSTALL_FAILED_UPDATE_INCOMPATIBLE) o downgrade bloqueado:
-            #    desinstalar el paquete en conflicto y volver a instalar limpiamente.
+            # 2. Nunca desinstalar si el APK es una versión mayor que la instalada.
+            #    Solo desinstalar y reemplazar si NO es actualización de versión mayor Y el usuario marcó la casilla.
             is_sig_conflict = "install_failed_update_incompatible" in low_last or "signatures do not match" in low_last
             is_downgrade_conflict = "install_failed_version_downgrade" in low_last
-            if allow_replace and (is_sig_conflict or is_downgrade_conflict):
+            if is_higher_version and is_sig_conflict:
+                ver_lbl = f" v{inst_vn} → v{apk_vn}" if (inst_vn and apk_vn) else ""
+                return False, f"INSTALL_FAILED_UPDATE_INCOMPATIBLE (firma distinta{ver_lbl}: no se desinstaló para conservar datos)"
+
+            if allow_replace and not is_higher_version and (is_sig_conflict or is_downgrade_conflict):
                 pkg = _extract_pkg_from_error(last, apk)
                 if pkg:
                     reason = "firma distinta" if is_sig_conflict else "versión anterior"
@@ -6239,7 +6318,7 @@ class RealTimeMultiADBApp:
                 code = m.group(1)
                 hints = {
                     "INSTALL_FAILED_VERSION_DOWNGRADE": "versión instalada es más nueva",
-                    "INSTALL_FAILED_UPDATE_INCOMPATIBLE": "firma distinta a la instalada",
+                    "INSTALL_FAILED_UPDATE_INCOMPATIBLE": "firma distinta a la instalada (no se desinstaló)",
                     "INSTALL_FAILED_INSUFFICIENT_STORAGE": "sin espacio",
                     "INSTALL_FAILED_OLDER_SDK": "Android demasiado antiguo",
                     "INSTALL_FAILED_USER_RESTRICTED": "instalación bloqueada por el dispositivo",
@@ -6252,7 +6331,7 @@ class RealTimeMultiADBApp:
                 return False, code
             return False, (last.splitlines()[-1] if last else "Error desconocido")[:160]
 
-        def _install_on_device(k, d, st, apks, allow_replace=True):
+        def _install_on_device(k, d, st, apks, allow_replace=False):
             name = d.get("name", "Dispositivo")
             try:
                 if st == "available" or not d.get("is_adb_connected"):
@@ -6270,6 +6349,7 @@ class RealTimeMultiADBApp:
                     target = resolve_active_adb_target(base, dev=d) or base
                 done = 0
                 replaced_any = False
+                last_ok_detail = ""
                 for apk in apks:
                     base_msg = f"⏳ Instalando {os.path.basename(apk)} ({done + 1}/{len(apks)})..."
                     _set_result(k, base_msg)
@@ -6288,9 +6368,13 @@ class RealTimeMultiADBApp:
                         return False
                     if "reemplazada" in str(msg).lower():
                         replaced_any = True
+                    last_ok_detail = str(msg or "")
                     done += 1
-                suffix = " (reemplazada por firma/versión)" if replaced_any else ""
-                _set_result(k, f"✔ {done} APK(s) instalada(s)/actualizada(s){suffix}")
+                if done == 1 and last_ok_detail and last_ok_detail != "OK":
+                    _set_result(k, f"✔ {os.path.basename(apks[0])}: {last_ok_detail}")
+                else:
+                    suffix = " (reemplazada por conflicto)" if replaced_any else ""
+                    _set_result(k, f"✔ {done} APK(s) instalada(s)/actualizada(s){suffix}")
                 return True
             except Exception as ex:
                 _set_result(k, f"✖ Error: {str(ex)[:120]}")
