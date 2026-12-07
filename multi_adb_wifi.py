@@ -2249,6 +2249,56 @@ def check_tcp_ports_fast(ip, ports, timeout=0.8):
             pass
     return open_list
 
+def is_wireless_debug_device(known_entry):
+    """True si el equipo usa Depuración inalámbrica (Android 11+): su último puerto fue dinámico (>= 30000)."""
+    try:
+        return int(str((known_entry or {}).get("last_port", "0"))) >= 30000
+    except Exception:
+        return False
+
+
+def scan_adb_tls_ports(ip, exclude=(), stop_event=None, timeout=0.25, workers=1000):
+    """Sondeo paralelo de los puertos dinámicos de Depuración inalámbrica (30000-65535) en una IP.
+    Muchos teléfonos descartan en silencio los puertos cerrados (sin RST), por eso se usa alta
+    concurrencia con timeout corto: ~8-10 s para el rango completo en Wi-Fi."""
+    excl = set(int(x) for x in exclude if str(x).isdigit())
+
+    def _chk(p):
+        if stop_event is not None and stop_event.is_set():
+            return None
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                return p if s.connect_ex((ip, p)) == 0 else None
+        except Exception:
+            return None
+
+    found = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for p in ex.map(_chk, range(30000, 65536)):
+            if p and p not in excl:
+                found.append(p)
+    return found
+
+
+def find_new_wireless_port_and_connect(ip, exclude=(), cflags=0, status_callback=None):
+    """
+    Teléfono ya vinculado cuyo puerto cambió (reinicio o al reactivar Depuración inalámbrica):
+    busca el puerto nuevo, conecta, verifica y lo guarda. Devuelve (ok, endpoint).
+    """
+    if status_callback:
+        status_callback(f"Buscando el nuevo puerto de Depuración inalámbrica en {ip}...")
+    for p in scan_adb_tls_ports(ip, exclude=exclude):
+        ep = f"{ip}:{p}"
+        if status_callback:
+            status_callback(f"Puerto nuevo detectado ({ep}). Conectando...")
+        is_on, _out, _unauth = connect_adb_endpoint_verified(ep, cflags=cflags, attempts=1)
+        if is_on:
+            save_known_device(ip, last_port=str(p))
+            return True, ep
+    return False, ""
+
+
 _EMU_CONNECT_FAIL_CACHE = {}
 _EMU_DISPLAYS_CACHE = {}
 _EMU_LOOPBACK_EP_RE = re.compile(r"^127\.\d+\.\d+\.\d+:\d+$")
@@ -2620,6 +2670,18 @@ def connect_ip_automatically(ip, known_port="", status_callback=None):
                 open_ports = [mdns_ports[ip][0]]
         except Exception:
             pass
+
+    # Teléfono ya vinculado por Depuración inalámbrica cuyo puerto cambió: localizar el puerto nuevo
+    if not open_ports and is_valid_lan_ipv4(ip) and is_wireless_debug_device(load_known_devices().get(ip, {})):
+        ok_new, ep_new = find_new_wireless_port_and_connect(ip, cflags=cflags, status_callback=status_callback)
+        if ok_new:
+            model = ""
+            try:
+                model = subprocess.run(["adb", "-s", ep_new, "shell", "getprop", "ro.product.model"], capture_output=True, text=True, creationflags=cflags, timeout=2).stdout.strip()
+                ensure_device_internet_stability(ep_new)
+            except Exception:
+                pass
+            return True, ep_new, model
 
     # Fallback inteligente USB: si TCP no respondió y el equipo USB coincide con esta IP o nombre en tabla
     if not open_ports:
@@ -3085,6 +3147,74 @@ class RealTimeMultiADBApp:
     # MONITOR EN TIEMPO REAL (SIN RECONEXIONES AUTOMÁTICAS INVASIVAS)
     # ==========================================================================
 
+    def _auto_reconnect_wireless_paired(self):
+        """
+        Reconecta sola a los teléfonos vinculados por Depuración inalámbrica (QR o código) aunque su
+        puerto haya cambiado: si el teléfono está presente en la red y no está conectado en ADB,
+        localiza su puerto nuevo y se conecta. Respeta las desconexiones manuales del usuario.
+        """
+        cflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            if not self.subnet or self.subnet == "127.0.0":
+                return
+            try:
+                adb_out = subprocess.run(["adb", "devices"], capture_output=True, text=True, errors="replace",
+                                         creationflags=cflags, timeout=3).stdout
+            except Exception:
+                return
+            connected_ips = set()
+            for line in adb_out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == "device" and re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", parts[0]):
+                    connected_ips.add(parts[0].split(":")[0])
+
+            attempts = getattr(self, "_paired_reconnect_attempts", {})
+            self._paired_reconnect_attempts = attempts
+            now_ts = time.time()
+            known = load_known_devices()
+            cands = []
+            for ip, k_info in known.items():
+                if not ip.startswith(self.subnet + ".") or ip == self.local_ip or ip in connected_ips:
+                    continue
+                if not is_wireless_debug_device(k_info):
+                    continue
+                if ip in self.user_disconnected or any(str(u).startswith(ip + ":") for u in self.user_disconnected):
+                    continue
+                # Esperar 2 min entre búsquedas fallidas para la misma IP
+                if now_ts - attempts.get(ip, 0) < 120.0:
+                    continue
+                cands.append(ip)
+            if not cands:
+                return
+            # Solo los teléfonos presentes en la red (responden ARP); comprobación en paralelo
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(cands))) as ex:
+                present = [ip for ip, mac in zip(cands, ex.map(get_mac_sendarp, cands)) if mac]
+            for ip in cands:
+                if ip not in present:
+                    attempts[ip] = now_ts
+            for ip in present:
+                if self._stop_watcher.is_set() or self.connecting:
+                    break
+                k_info = known.get(ip, {})
+                attempts[ip] = now_ts
+                old_port = k_info.get("last_port", "")
+                # Primero el último puerto conocido (pudo no cambiar)
+                if old_port and check_tcp_ports_fast(ip, [old_port], timeout=0.6):
+                    ok_old, _o, _u = connect_adb_endpoint_verified(f"{ip}:{old_port}", cflags=cflags, attempts=1)
+                    if ok_old:
+                        attempts.pop(ip, None)
+                        self.set_status(f"Reconectado automáticamente a {k_info.get('name') or ip} ({ip}:{old_port}).")
+                        continue
+                ok, ep = find_new_wireless_port_and_connect(ip, exclude=[old_port] if old_port else (), cflags=cflags)
+                if ok:
+                    attempts.pop(ip, None)
+                    ensure_device_internet_stability(ep)
+                    self.set_status(f"Puerto nuevo detectado: reconectado automáticamente a {k_info.get('name') or ip} ({ep}).")
+        except Exception:
+            pass
+        finally:
+            self._paired_reconnect_running = False
+
     def _auto_watcher_loop(self):
         """
         Hilo en segundo plano continuo (cada 2.5s):
@@ -3114,6 +3244,13 @@ class RealTimeMultiADBApp:
                                 subprocess.Popen(["adb", "-s", s_tgt, "shell", ":"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=cflags)
                             except Exception:
                                 pass
+
+                # 0a. Reconexión automática de teléfonos ya vinculados cuyo puerto cambió (cada 30s, en segundo plano)
+                if (now_curr - getattr(self, "_last_paired_reconnect_time", 0) > 30.0
+                        and not getattr(self, "_paired_reconnect_running", False)):
+                    self._last_paired_reconnect_time = now_curr
+                    self._paired_reconnect_running = True
+                    threading.Thread(target=self._auto_reconnect_wireless_paired, daemon=True).start()
 
                 # 0b. Detectar cambio automático de red Wi-Fi / subred cada 12s
                 if now_curr - getattr(self, "_last_net_check_time", 0) > 12.0:
@@ -5269,20 +5406,10 @@ class RealTimeMultiADBApp:
             scan_state = {"running": False, "last": 0.0}
 
             def _scan_connect_ports_bg():
-                def _chk(p):
-                    if stop_qr_event.is_set():
-                        return None
-                    try:
-                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                            s.settimeout(0.3)
-                            return p if s.connect_ex((pair_ip, p)) == 0 else None
-                    except Exception:
-                        return None
                 try:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=300) as ex:
-                        for p in ex.map(_chk, range(30000, 65536)):
-                            if p and p != pair_port and p not in scan_found:
-                                scan_found.append(p)
+                    for p in scan_adb_tls_ports(pair_ip, exclude=[pair_port], stop_event=stop_qr_event):
+                        if p not in scan_found:
+                            scan_found.append(p)
                 finally:
                     scan_state["running"] = False
 
