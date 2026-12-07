@@ -1675,8 +1675,42 @@ def wake_device_to_pc_route(serial, pc_ip, cflags=0):
     except Exception as e:
         return False, str(e)
 
+# IPs que rechazaron el inicio de sesión ADB (quedaron 'offline': el teléfono no está vinculado con
+# esta PC). La reconexión automática las omite hasta que una conexión a esa IP funcione, porque cada
+# intento deja un dispositivo 'offline' y otras herramientas ADB (p. ej. AndroidDrive) muestran un aviso.
+_ADB_REJECTED_IPS = set()
+
+
+def _set_adb_rejected(ip, rejected):
+    """Guarda en memoria y en known_devices.json (campo adb_rejected) si la IP rechazó la conexión ADB,
+    para que el bloqueo de la reconexión automática se mantenga al reiniciar la app."""
+    if rejected:
+        _ADB_REJECTED_IPS.add(ip)
+    else:
+        _ADB_REJECTED_IPS.discard(ip)
+    try:
+        data = load_known_devices()
+        entry = data.get(ip)
+        if entry is None or bool(entry.get("adb_rejected")) == bool(rejected):
+            return
+        if rejected:
+            entry["adb_rejected"] = True
+        else:
+            entry.pop("adb_rejected", None)
+        with open(KNOWN_DEVICES_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def is_adb_rejected(ip, known_entry=None):
+    """True si la IP rechazó la conexión ADB (en esta sesión o guardado en known_devices.json)."""
+    return ip in _ADB_REJECTED_IPS or bool((known_entry or {}).get("adb_rejected"))
+
+
 def connect_adb_endpoint_verified(ep, cflags=0, attempts=2):
     """Conecta ADB al endpoint IP:puerto y verifica handshake real en estado 'device' (no 'offline')."""
+    ip_only = str(ep).rsplit(":", 1)[0]
     last_out = ""
     is_unauth = False
     for att in range(attempts):
@@ -1702,6 +1736,7 @@ def connect_adb_endpoint_verified(ep, cflags=0, attempts=2):
                         parts = line.split()
                         st = parts[1] if len(parts) >= 2 else ""
                         if st == "device":
+                            _set_adb_rejected(ip_only, False)
                             return True, last_out, False
                         elif st == "unauthorized":
                             return False, "Requiere autorizar la PC en la pantalla del dispositivo.", True
@@ -1710,6 +1745,7 @@ def connect_adb_endpoint_verified(ep, cflags=0, attempts=2):
             except Exception:
                 pass
         if saw_offline:
+            _set_adb_rejected(ip_only, True)
             try:
                 subprocess.run(["adb", "disconnect", ep], capture_output=True, creationflags=cflags, timeout=2)
             except Exception:
@@ -2281,10 +2317,11 @@ def scan_adb_tls_ports(ip, exclude=(), stop_event=None, timeout=0.25, workers=10
     return found
 
 
-def find_new_wireless_port_and_connect(ip, exclude=(), cflags=0, status_callback=None):
+def find_new_wireless_port_and_connect(ip, exclude=(), cflags=0, status_callback=None, stop_on_reject=False):
     """
     Teléfono ya vinculado cuyo puerto cambió (reinicio o al reactivar Depuración inalámbrica):
     busca el puerto nuevo, conecta, verifica y lo guarda. Devuelve (ok, endpoint).
+    Con stop_on_reject, deja de probar puertos en cuanto el teléfono rechaza la conexión (offline).
     """
     if status_callback:
         status_callback(f"Buscando el nuevo puerto de Depuración inalámbrica en {ip}...")
@@ -2296,6 +2333,8 @@ def find_new_wireless_port_and_connect(ip, exclude=(), cflags=0, status_callback
         if is_on:
             save_known_device(ip, last_port=str(p))
             return True, ep
+        if stop_on_reject and ip in _ADB_REJECTED_IPS:
+            break
     return False, ""
 
 
@@ -3180,6 +3219,9 @@ class RealTimeMultiADBApp:
                     continue
                 if ip in self.user_disconnected or any(str(u).startswith(ip + ":") for u in self.user_disconnected):
                     continue
+                # El teléfono rechazó la conexión (no vinculado con esta PC): no reintentar solo
+                if is_adb_rejected(ip, k_info):
+                    continue
                 # Espera creciente entre intentos fallidos para la misma IP (2, 4, 8... hasta 60 min):
                 # un intento fallido deja la conexión 'offline' unos segundos y otras herramientas
                 # ADB (p. ej. AndroidDrive) muestran un aviso cada vez.
@@ -3209,7 +3251,10 @@ class RealTimeMultiADBApp:
                         getattr(self, "_paired_reconnect_fails", {}).pop(ip, None)
                         self.set_status(f"Reconectado automáticamente a {k_info.get('name') or ip} ({ip}:{old_port}).")
                         continue
-                ok, ep = find_new_wireless_port_and_connect(ip, exclude=[old_port] if old_port else (), cflags=cflags)
+                    if ip in _ADB_REJECTED_IPS:
+                        continue
+                ok, ep = find_new_wireless_port_and_connect(ip, exclude=[old_port] if old_port else (), cflags=cflags,
+                                                            stop_on_reject=True)
                 if not ok:
                     fails_map = getattr(self, "_paired_reconnect_fails", {})
                     self._paired_reconnect_fails = fails_map
