@@ -3180,8 +3180,11 @@ class RealTimeMultiADBApp:
                     continue
                 if ip in self.user_disconnected or any(str(u).startswith(ip + ":") for u in self.user_disconnected):
                     continue
-                # Esperar 2 min entre búsquedas fallidas para la misma IP
-                if now_ts - attempts.get(ip, 0) < 120.0:
+                # Espera creciente entre intentos fallidos para la misma IP (2, 4, 8... hasta 60 min):
+                # un intento fallido deja la conexión 'offline' unos segundos y otras herramientas
+                # ADB (p. ej. AndroidDrive) muestran un aviso cada vez.
+                fails = getattr(self, "_paired_reconnect_fails", {}).get(ip, 0)
+                if now_ts - attempts.get(ip, 0) < min(120.0 * (2 ** fails), 3600.0):
                     continue
                 cands.append(ip)
             if not cands:
@@ -3203,11 +3206,17 @@ class RealTimeMultiADBApp:
                     ok_old, _o, _u = connect_adb_endpoint_verified(f"{ip}:{old_port}", cflags=cflags, attempts=1)
                     if ok_old:
                         attempts.pop(ip, None)
+                        getattr(self, "_paired_reconnect_fails", {}).pop(ip, None)
                         self.set_status(f"Reconectado automáticamente a {k_info.get('name') or ip} ({ip}:{old_port}).")
                         continue
                 ok, ep = find_new_wireless_port_and_connect(ip, exclude=[old_port] if old_port else (), cflags=cflags)
+                if not ok:
+                    fails_map = getattr(self, "_paired_reconnect_fails", {})
+                    self._paired_reconnect_fails = fails_map
+                    fails_map[ip] = min(fails_map.get(ip, 0) + 1, 5)
                 if ok:
                     attempts.pop(ip, None)
+                    getattr(self, "_paired_reconnect_fails", {}).pop(ip, None)
                     ensure_device_internet_stability(ep)
                     self.set_status(f"Puerto nuevo detectado: reconectado automáticamente a {k_info.get('name') or ip} ({ep}).")
         except Exception:
