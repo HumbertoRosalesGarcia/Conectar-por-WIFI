@@ -4944,7 +4944,7 @@ class RealTimeMultiADBApp:
             for r_k, r_info in self.device_rows.items():
                 r_dev = r_info.get("dev", {})
                 r_ip = r_dev.get("ip", "")
-                if r_ip and r_ip != pc_ip and not r_dev.get("is_router") and not r_dev.get("is_local_or_router"):
+                if r_ip and r_ip != pc_ip and is_valid_lan_ipv4(r_ip) and not r_dev.get("is_router") and not r_dev.get("is_local_or_router"):
                     ip_manual_entry.insert(0, r_ip)
                     break
             row_idx += 1
@@ -5263,14 +5263,43 @@ class RealTimeMultiADBApp:
                     return False, out
                 return False, out
 
+            # Respaldo: algunos teléfonos (p. ej. Xiaomi/Redmi HyperOS) vinculan pero NO anuncian
+            # _adb-tls-connect por mDNS. Se sondean en paralelo los puertos dinámicos del teléfono.
+            scan_found = []
+            scan_state = {"running": False, "last": 0.0}
+
+            def _scan_connect_ports_bg():
+                def _chk(p):
+                    if stop_qr_event.is_set():
+                        return None
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                            s.settimeout(0.3)
+                            return p if s.connect_ex((pair_ip, p)) == 0 else None
+                    except Exception:
+                        return None
+                try:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=300) as ex:
+                        for p in ex.map(_chk, range(30000, 65536)):
+                            if p and p != pair_port and p not in scan_found:
+                                scan_found.append(p)
+                finally:
+                    scan_state["running"] = False
+
             # Buscar el puerto de conexión: Unicast mDNS directo al teléfono (instantáneo) + ADB mDNS + Zeroconf
+            # + sondeo de puertos en segundo plano si el teléfono no anuncia el servicio
             c_start = time.time()
             connect_port = None
             detected_model = ""
             conn_out = ""
             tried_conn_counts = {}
-            while not stop_qr_event.is_set() and not connect_port and (time.time() - c_start) < 25:
-                cands = []
+            while not stop_qr_event.is_set() and not connect_port and (time.time() - c_start) < 45:
+                if (not scan_state["running"] and (time.time() - c_start) > 3
+                        and (time.time() - scan_state["last"]) > 10):
+                    scan_state.update(running=True, last=time.time())
+                    _set_status("✔ ¡Vinculado con éxito! Buscando puerto de conexión (sondeo directo)...", "#196f3d")
+                    threading.Thread(target=_scan_connect_ports_bg, daemon=True).start()
+                cands = list(scan_found)
                 # 1. Consulta Unicast mDNS directa al teléfono vinculado (~200ms incluso si router bloquea multicast)
                 for s_info in query_unicast_mdns_adb([pair_ip], "_adb-tls-connect._tcp.local",
                                                      local_ip=pc_ip, wait_s=0.75, bursts=2, stop_event=stop_qr_event):
