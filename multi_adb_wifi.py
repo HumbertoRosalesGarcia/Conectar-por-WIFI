@@ -170,7 +170,87 @@ def terminate_all_child_processes():
         _KILL_JOB = None
 
 
-_KILL_JOB = _create_kill_on_close_job()
+def _parse_update_args():
+    """Argumentos que recibe la instancia nueva al usar el botón Actualizar:
+    --update-from <pid de la instancia anterior> --job <handle heredado del Job Object>."""
+    res = {}
+    argv = sys.argv[1:]
+    for i, a in enumerate(argv[:-1]):
+        if a in ("--update-from", "--job") and argv[i + 1].isdigit():
+            res[a] = int(argv[i + 1])
+    return res
+
+
+_UPDATE_ARGS = _parse_update_args()
+
+
+def _adopt_inherited_job():
+    """Instancia nueva tras Actualizar: toma el Job Object heredado de la anterior, que contiene las
+    ventanas de Scrcpy ya abiertas, para que sigan abiertas y se cierren cuando esta instancia termine."""
+    h = _UPDATE_ARGS.get("--job")
+    if not h or os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        return (k32, h)
+    except Exception:
+        return None
+
+
+def _duplicate_job_handle_inheritable():
+    """Copia heredable del handle del Job Object, para pasarlo a la instancia nueva."""
+    if not _KILL_JOB:
+        return None
+    try:
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.DuplicateHandle.restype = wintypes.BOOL
+        k32.DuplicateHandle.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+                                        ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD,
+                                        wintypes.BOOL, wintypes.DWORD]
+        cur = k32.GetCurrentProcess()
+        out = wintypes.HANDLE()
+        if not k32.DuplicateHandle(cur, _KILL_JOB[1], cur, ctypes.byref(out), 0, True, 0x2):  # DUPLICATE_SAME_ACCESS
+            return None
+        return int(out.value)
+    except Exception:
+        return None
+
+
+def _wait_previous_instance_exit(timeout_ms=20000):
+    """Instancia nueva tras Actualizar: espera a que la anterior termine de cerrarse."""
+    pid = _UPDATE_ARGS.get("--update-from")
+    if not pid or os.name != "nt":
+        return
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k32.OpenProcess(0x00100000, 0, pid)  # SYNCHRONIZE
+        if h:
+            k32.WaitForSingleObject(h, timeout_ms)
+            k32.CloseHandle(h)
+    except Exception:
+        pass
+
+
+def detach_scrcpy_processes():
+    """Saca las ventanas de Scrcpy del registro de subprocesos para que no se cierren al reiniciar
+    la app con Actualizar (siguen en el Job Object, que hereda la instancia nueva)."""
+    with _CHILD_PROCS_LOCK:
+        for p in list(_CHILD_PROCS):
+            if _is_scrcpy_command((p.args,), {}):
+                _CHILD_PROCS.discard(p)
+
+
+_KILL_JOB = _adopt_inherited_job() or _create_kill_on_close_job()
 subprocess.Popen = _TrackedPopen
 atexit.register(terminate_all_child_processes)
 
@@ -1389,7 +1469,11 @@ def launch_remote_control(serial_or_ip, display_id=0, device_name="", dev=None, 
 
     def _launch_and_check():
         try:
-            proc = subprocess.Popen(cmd, creationflags=cflags, stderr=subprocess.PIPE, text=True, errors="replace")
+            # stderr a un archivo temporal (no a una tubería): así Scrcpy sigue funcionando aunque esta
+            # instancia se cierre con el botón Actualizar. El archivo se borra solo al cerrarse Scrcpy.
+            import tempfile
+            err_file = tempfile.TemporaryFile()
+            proc = subprocess.Popen(cmd, creationflags=cflags, stderr=err_file)
             if legacy_mic_target:
                 start_android_legacy_mic_stream(legacy_mic_target, proc, device_name=name_clean)
             if display_id == 0 and (audio_source == "mic" or is_kds_no_hw_mic):
@@ -1397,23 +1481,17 @@ def launch_remote_control(serial_or_ip, display_id=0, device_name="", dev=None, 
             try:
                 ret = proc.wait(timeout=2.0)
                 if ret != 0 and not _APP_SHUTTING_DOWN.is_set():
-                    err_lines = proc.stderr.read()
+                    err_file.seek(0)
+                    err_lines = err_file.read().decode("utf-8", errors="replace")
                     err_msg = err_lines.strip().splitlines()[-1] if err_lines.strip() else f"Código de salida: {ret}"
                     messagebox.showerror("Error en Pantalla", f"No se pudo proyectar la pantalla de {name_clean}:\n{err_msg}")
             except subprocess.TimeoutExpired:
-                # En ejecución normal. Drenar stderr en segundo plano para evitar bloqueos
-                def _drain(pipe):
-                    try:
-                        while pipe.read(1024):
-                            pass
-                    except Exception:
-                        pass
-                    finally:
-                        try:
-                            pipe.close()
-                        except Exception:
-                            pass
-                threading.Thread(target=_drain, args=(proc.stderr,), daemon=True).start()
+                pass  # En ejecución normal
+            finally:
+                try:
+                    err_file.close()
+                except Exception:
+                    pass
         except Exception as e:
             messagebox.showerror("Error al Iniciar", f"No se pudo iniciar el control remoto: {e}")
 
@@ -2973,6 +3051,7 @@ class RealTimeMultiADBApp:
         ttk.Button(action_frame, text="Deseleccionar Todos", command=self.deselect_all).pack(side=tk.LEFT, padx=4)
 
         ttk.Button(action_frame, text="❌ Desconectar Todo ADB", command=self.disconnect_all).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(action_frame, text="🔄 Actualizar", command=self.restart_for_update).pack(side=tk.RIGHT, padx=4)
         self.btn_connect = ttk.Button(
             action_frame,
             text="⚡ Conectar Seleccionados",
@@ -3087,6 +3166,42 @@ class RealTimeMultiADBApp:
             self.root.destroy()
         except Exception:
             pass
+
+    def restart_for_update(self):
+        """
+        Botón Actualizar: reinicia el programa con el código actual del disco sin cerrar las ventanas
+        de Scrcpy abiertas ni las conexiones ADB (estas viven en el servidor adb, aparte de la app).
+        La instancia nueva hereda el Job Object de las ventanas de Scrcpy.
+        """
+        script = os.path.abspath(__file__)
+        try:
+            import py_compile
+            py_compile.compile(script, doraise=True)
+        except Exception as e:
+            messagebox.showerror("Actualizar",
+                                 f"El código nuevo tiene un error y no se puede iniciar. La app sigue abierta.\n\n{e}")
+            return
+        if self.connecting:
+            if not messagebox.askyesno("Actualizar", "Hay una conexión en curso. ¿Actualizar de todos modos?"):
+                return
+
+        job_h = _duplicate_job_handle_inheritable()
+        cmd = [sys.executable, script, "--update-from", str(os.getpid())]
+        kwargs = {"cwd": _SCRIPT_DIR, "close_fds": True}
+        if job_h:
+            cmd += ["--job", str(job_h)]
+            si = subprocess.STARTUPINFO()
+            si.lpAttributeList = {"handle_list": [job_h]}
+            kwargs["startupinfo"] = si
+        try:
+            _OriginalPopen(cmd, **kwargs)
+        except Exception as e:
+            messagebox.showerror("Actualizar", f"No se pudo iniciar la versión nueva: {e}")
+            return
+
+        # Las ventanas de Scrcpy quedan a cargo de la instancia nueva
+        detach_scrcpy_processes()
+        self._on_closing()
 
     def post_gui(self, fn, *args, **kwargs):
         self.msg_queue.put((fn, args, kwargs))
@@ -7169,6 +7284,7 @@ def release_single_instance_lock():
 
 
 if __name__ == "__main__":
+    _wait_previous_instance_exit()
     if not acquire_single_instance_lock():
         sys.exit(0)
     try:
